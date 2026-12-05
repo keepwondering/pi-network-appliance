@@ -1,0 +1,55 @@
+# VPN traffic to the host's published UI port is masqueraded by wg-easy.
+# UFW sees the Docker bridge source, rather than the original 10.8.0.x client.
+- name: Read wg-easy network attachments
+  ansible.builtin.command:
+    argv:
+      - docker
+      - inspect
+      - --format
+      - "{% raw %}{{json .NetworkSettings.Networks}}{% endraw %}"
+      - wg-easy
+  register: wg_easy_networks
+  changed_when: false
+  check_mode: false
+
+- name: Require one wg-easy network for UI access
+  ansible.builtin.assert:
+    that: (wg_easy_networks.stdout | from_json) | length == 1
+    fail_msg: wg-easy must use one dedicated Docker bridge network.
+
+- name: Read the wg-easy bridge configuration
+  ansible.builtin.command:
+    argv:
+      - docker
+      - network
+      - inspect
+      - "{{ (wg_easy_networks.stdout | from_json).keys() | first }}"
+  register: wg_easy_network_inspect
+  changed_when: false
+  check_mode: false
+
+- name: Resolve the current Docker bridge
+  ansible.builtin.set_fact:
+    wg_easy_bridge_network: "{{ (wg_easy_network_inspect.stdout | from_json)[0] }}"
+
+- name: Require an IPv4 Docker bridge
+  ansible.builtin.assert:
+    that:
+      - wg_easy_bridge_network.Driver == 'bridge'
+      - wg_easy_bridge_network.IPAM.Config | selectattr('Subnet', 'defined') | rejectattr('Subnet', 'search', ':') | list | length == 1
+    fail_msg: wg-easy UI access requires a Docker bridge with one IPv4 subnet.
+
+- name: Resolve the bridge interface and subnet
+  ansible.builtin.set_fact:
+    wg_easy_bridge_interface: "{{ (wg_easy_bridge_network.Options | default({}, true)).get('com.docker.network.bridge.name', 'docker0' if wg_easy_bridge_network.Name == 'bridge' else 'br-' ~ wg_easy_bridge_network.Id[:12]) }}"
+    wg_easy_bridge_subnet: "{{ (wg_easy_bridge_network.IPAM.Config | selectattr('Subnet', 'defined') | rejectattr('Subnet', 'search', ':') | first).Subnet }}"
+
+- name: Allow VPN hairpin access to the LAN-addressed wg-easy UI
+  community.general.ufw:
+    rule: allow
+    interface_in: "{{ wg_easy_bridge_interface }}"
+    from_ip: "{{ wg_easy_bridge_subnet }}"
+    to_ip: "{{ pihole_ip_primary }}"
+    port: "{{ wg_ui_port }}"
+    proto: tcp
+    comment: wg-easy UI VPN hairpin

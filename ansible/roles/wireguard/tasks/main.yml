@@ -22,3 +22,7 @@
     files:
       - compose.yml
     state: present
+
+- name: Reconcile VPN access to the UI through its LAN address
+  ansible.builtin.import_tasks: ui_access.yml
+  tags: [wireguard_ui_access]
